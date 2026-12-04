@@ -79,6 +79,8 @@ The key needs write access, and a team owner or admin must create it. The CLI ne
 
 Send a group to `POST https://api.inference.net/v1/async/group/embeddings`. Set `webhook_id` to the webhook identifier from setup.
 
+Use `https://` image URLs (for example a public CDN or presigned S3 GET URL) so GPU workers fetch each image directly when processing the request. Request bodies stay small and a single group can hold up to 50 requests of 50 images (2,500 images).
+
 ```sh
 curl https://api.inference.net/v1/async/group/embeddings \
   -H "Authorization: Bearer $INFERENCE_API_KEY" \
@@ -91,8 +93,8 @@ curl https://api.inference.net/v1/async/group/embeddings \
       "model": "your-embedding-model-id",
       "encoding_format": "base64",
       "input": [
-        [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/4AAQ..." } }] }],
-        [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/4BBQ..." } }] }]
+        [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "https://cdn.example.com/cats/0001.jpg" } }] }],
+        [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "https://cdn.example.com/cats/0002.jpg" } }] }]
       ],
       "metadata": { "custom_ids": ["cats/0001.jpg", "cats/0002.jpg"] }
     }]
@@ -102,7 +104,7 @@ curl https://api.inference.net/v1/async/group/embeddings \
 
 When every request in the group is done, inference.net sends one `slow-group.completed` webhook, and the Worker saves it to S3.
 
-- Each `input` entry is one image: a list with one user message that has one `image_url` part.
+- Each `input` entry is one image: a list with one user message that has one `image_url` part. Base64 data URLs (`data:image/jpeg;base64,...`) also work for local files, though `https://` URLs are recommended for large runs.
 - Put your own ids in `metadata.custom_ids`, in input order.
 - Set `"encoding_format": "base64"`. A vector is then about 4 KB instead of about 10.5 KB as a float array.
 - Send your own `User-Agent`. The API blocks some default ones, for example Python `urllib`'s, with HTTP 403 (error code 1010).
@@ -114,9 +116,9 @@ Full clients in Python, Node.js and curl are in [`examples/`](examples/).
 <summary><b>Limits</b></summary>
 
 - A request embeds 1–50 images.
-- Each image is a base64 data URL (`image/png`, `image/jpeg`, `image/gif` or `image/webp`) of at most 524,288 characters, about 384 KB of image, or an `https://` URL such as a presigned S3 GET. See [Image URLs](examples/README.md#image-urls).
+- Each image is an `https://` URL of at most 4,096 characters (redirects up to 4 hops must stay on `https://`) pointing to a PNG, JPEG, GIF or WebP image of at most 384 KiB, or a base64 data URL of at most 524,288 characters. See [Image URLs](examples/README.md#image-urls).
 - The group body must stay under 32 MiB.
-- Send 50 images per request, not one. Each group is one webhook and one S3 object. See Cost under [Reference](#reference).
+- Send 50 images per request, not one. With image URLs, send 50 requests per group (2,500 images). Each group is one webhook and one S3 object. See Cost under [Reference](#reference).
 
 </details>
 

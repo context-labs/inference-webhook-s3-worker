@@ -7,11 +7,13 @@ skips images that are already submitted, so an interrupted run resumes.
 
 Usage (Python 3.10+, stdlib only; boto3 for s3:// paths and --reconcile):
   export INFERENCE_API_KEY=... INFERENCE_WEBHOOK_ID=... INFERENCE_MODEL=...
+  # Recommended: pass https:// image URLs (or presigned s3:// paths) with 50 requests x 50 images = 2,500 images/group:
+  python submit.py urls.csv --requests-per-group 50 --rate 2000
+  python submit.py s3-manifest.csv --presign-hours 72 --requests-per-group 50  # s3:// paths sent as presigned URLs
+  # Local files (base64-encoded into data URLs; default 10 requests x 50 images = 500 images/group):
   python submit.py ./images                   # every .jpg/.jpeg/.png/.webp under a folder; id = relative path
-  python submit.py manifest.csv               # CSV with header "id,path"; path may be s3://bucket/key (needs boto3)
   python submit.py manifest.csv --rate 2000 --concurrency 16 --log submitted.jsonl
-  python submit.py manifest.csv --presign-hours 72 --requests-per-group 50   # s3:// paths sent as presigned URLs
-  python submit.py ./images --embed-dtype float16                            # half-size vectors
+  python submit.py urls.csv --requests-per-group 50 --embed-dtype float16      # half-size vectors
   python submit.py manifest.csv --reconcile s3://my-bucket/embeddings/ --dry-run   # count ids with no result in S3
   python submit.py manifest.csv --reconcile s3://my-bucket/embeddings/             # resubmit only those
 
