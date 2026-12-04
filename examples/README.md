@@ -6,27 +6,39 @@ set to the webhook from `setup`. The Worker saves each finished group to
 
 | File | What it does |
 | --- | --- |
-| [`curl.sh`](curl.sh) | One group with 1–50 images. Use it as a smoke test. |
-| [`python/submit.py`](python/submit.py) | Python 3.10+, standard library only. Reads a folder or an `id,path` CSV, then submits groups with a target rate, retries and resume. |
-| [`submit-embeddings.ts`](submit-embeddings.ts) | Does the same in Node.js 22.18+, with no dependencies. |
+| [`curl.sh`](curl.sh) | One group with 1–50 `https://` image URLs or local files. Use it as a smoke test. |
+| [`python/submit.py`](python/submit.py) | Python 3.10+, standard library only (`boto3` for `s3://` presigning and `--reconcile`). Reads an `id,path` CSV (URLs, `s3://`, or paths) or a folder, then submits groups with a target rate, retries and resume. |
+| [`submit-embeddings.ts`](submit-embeddings.ts) | Does the same in Node.js 22.18+, with no dependencies (including local SigV4 `s3://` presigning via `PRESIGN_HOURS`). |
 | [`python/read_results.py`](python/read_results.py) | Yields `(custom_id, np.float32 vector)` from a group object, local or `s3://`. |
-| [`typescript/embed-minimal.ts`](typescript/embed-minimal.ts) | The smallest correct Node.js 22.18+ client: one group of up to 2,500 images, no retries. |
+| [`typescript/embed-minimal.ts`](typescript/embed-minimal.ts) | The smallest correct Node.js 22.18+ client: one group of up to 2,500 `https://` image URLs (or local files), no retries. |
 | [`typescript/read-results.ts`](typescript/read-results.ts) | Yields `[customId, Float32Array]` from a local group object. Download it with `aws s3 cp` first. |
 
 inference.net gives you the model id for your account. Set it in `INFERENCE_MODEL`.
 
 ## Quick start
 
+Prefer `https://` image URLs (or locally presigned `s3://` URLs) over base64 data URLs: GPU workers fetch the images directly when running inference, request bodies stay small, and each group can hold 50 requests × 50 images (2,500 images).
+
 ```sh
 export INFERENCE_API_KEY=...        # inference.net API key with write access
 export INFERENCE_WEBHOOK_ID=...     # webhook identifier from setup
 export INFERENCE_MODEL=...          # your embedding model id
 
-examples/curl.sh a.jpg b.jpg        # prints {"groupId":"...","groupSize":1}
+# Smoke test with image URLs (prints {"groupId":"...","groupSize":1})
+examples/curl.sh https://cdn.example.com/cats/0001.jpg https://cdn.example.com/cats/0002.jpg
 
+# Bulk submit from a CSV manifest of https:// URLs (2,500 images per group)
+python examples/python/submit.py urls.csv --requests-per-group 50 --rate 1000
+# or in Node.js (zero dependencies)
+REQUESTS_PER_GROUP=50 RATE=1000 node examples/submit-embeddings.ts urls.csv
+
+# Bulk submit from an s3:// manifest, presigned locally for 72 h
+python examples/python/submit.py s3-manifest.csv --presign-hours 72 --requests-per-group 50
+# or in Node.js
+PRESIGN_HOURS=72 REQUESTS_PER_GROUP=50 node examples/submit-embeddings.ts s3-manifest.csv
+
+# Local files (sent as base64 data URLs) also work:
 python examples/python/submit.py ./images --rate 1000
-# or
-RATE=1000 node examples/submit-embeddings.ts ./images
 ```
 
 Both submitters print one JSON line per accepted group and append it to `submitted.jsonl`:
@@ -51,7 +63,8 @@ for custom_id, vec in iter_group(load("s3://my-bucket/embeddings/groups/abc.json
 Node.js 22.18+ runs the `.ts` files directly. They need no dependencies.
 
 ```sh
-node examples/typescript/embed-minimal.ts a.jpg b.jpg   # prints {"groupId":"...","groupSize":1}
+node examples/typescript/embed-minimal.ts https://cdn.example.com/a.jpg https://cdn.example.com/b.jpg
+# prints {"groupId":"...","groupSize":1}
 aws s3 cp s3://my-bucket/embeddings/groups/<groupId>.json .
 node examples/typescript/read-results.ts <groupId>.json
 ```
@@ -80,8 +93,8 @@ Python `urllib`'s, with `403 error code: 1010`.
       "model": "<your model id>",
       "encoding_format": "base64",
       "input": [
-        [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/4AAQ..." } }] }],
-        [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/4BBQ..." } }] }]
+        [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "https://cdn.example.com/cats/0001.jpg" } }] }],
+        [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "https://cdn.example.com/cats/0002.jpg" } }] }]
       ],
       "metadata": { "custom_ids": ["cats/0001.jpg", "cats/0002.jpg"] }
     }
@@ -90,26 +103,47 @@ Python `urllib`'s, with `403 error code: 1010`.
 ```
 
 - Each `input` entry is one image: a list with one user message that has one `image_url` part.
+- Pass an `https://` URL (recommended — see [Image URLs](#image-urls)) or a base64 data URL (`data:image/jpeg;base64,...`) for local files.
 - `metadata.custom_ids` holds your ids in input order. `response.data[i]` (`index` = `i`) is the vector of `custom_ids[i]`.
 - The response is `{"groupId": "...", "groupSize": <number of requests>}`.
 - With `encoding_format: "base64"`, each vector is base64 of little-endian float32 values. It is about 3 times smaller than `"float"`.
 - Add `"embed_dtype": "float16"` next to `encoding_format` to get [half-size vectors](#half-size-vectors-float16).
-- An image can also be an `https://` URL that inference.net fetches. See [Image URLs](#image-urls).
 - Send an `Idempotency-Key` header, so a retried POST does not make a second group. See [Retries](#retries).
 
 ## Image URLs
 
-Instead of a data URL, `image_url.url` can be an `https://` URL, for example a presigned S3 GET.
-The body then stays small, so a group can hold 50 requests of 50 images.
+Instead of base64 data URLs, pass an `https://` URL in `image_url.url` (for example a public CDN URL or a presigned S3/R2 GET URL). GPU workers fetch the image directly when processing the request, so request bodies stay small and a group can hold 50 requests of 50 images (2,500 images).
 
-```sh
-python examples/python/submit.py manifest.csv --presign-hours 72 --requests-per-group 50
+An `id,path` CSV manifest with direct `https://` URLs (`urls.csv`):
+
+```csv
+id,path
+cats/0001.jpg,https://cdn.example.com/cats/0001.jpg
+cats/0002.jpg,https://cdn.example.com/cats/0002.jpg
 ```
 
-- `--presign-hours` sends each `s3://` path in the manifest as a presigned GET URL, signed
-  locally by boto3 with SigV4 for the region in `AWS_REGION` or your profile. That must be the
-  region of the images' bucket. A manifest path that starts with `https://` is always sent as
-  it is, also by `submit-embeddings.ts`.
+```sh
+python examples/python/submit.py urls.csv --requests-per-group 50 --rate 2000
+# or in Node.js:
+REQUESTS_PER_GROUP=50 RATE=2000 node examples/submit-embeddings.ts urls.csv
+```
+
+Or an `id,path` CSV manifest with `s3://bucket/key` paths (`s3-manifest.csv`), presigned locally without calling S3:
+
+```csv
+id,path
+cats/0001.jpg,s3://my-images/cats/0001.jpg
+cats/0002.jpg,s3://my-images/cats/0002.jpg
+```
+
+```sh
+python examples/python/submit.py s3-manifest.csv --presign-hours 72 --requests-per-group 50
+# or in Node.js (zero dependencies; set AWS_ENDPOINT_URL_S3 for R2/S3-compatible buckets):
+AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=us-east-1 \
+  PRESIGN_HOURS=72 REQUESTS_PER_GROUP=50 node examples/submit-embeddings.ts s3-manifest.csv
+```
+
+- `--presign-hours` (Python) and `PRESIGN_HOURS` (Node.js) sign each `s3://` path locally with SigV4 for the region in `AWS_REGION` (or your AWS profile for Python). That must match the images' bucket region. Set `AWS_ENDPOINT_URL_S3` to presign against Cloudflare R2 or another S3-compatible store. A manifest path starting with `https://` is always sent as-is.
 - Presign for at least 72 hours: a request can wait up to 72 hours before it runs. S3 allows
   at most 7 days (168 hours), and only for URLs signed with an IAM user's access key. A URL
   signed with temporary credentials (SSO, an assumed role, STS) stops working when that
@@ -117,15 +151,20 @@ python examples/python/submit.py manifest.csv --presign-hours 72 --requests-per-
 - URL rules, checked at submit (`400` otherwise): `https` only, a public host name (no IP
   address, no `localhost`), no `user:password@`, at most 4,096 characters.
 - inference.net fetches each URL when the request runs. The image must be PNG, JPEG, GIF or
-  WebP and at most 384 KiB. `408`, `429` and `5xx` answers are retried twice.
-- A URL that cannot be fetched fails only its own request: `state: "Failed"`, and
-  `stateMessage` says why, for example `the server answered HTTP 403 (an expired presigned URL
-  answers 403)`. [Reconcile](#reconcile-with-s3) resubmits those ids with new URLs.
+  WebP, at most 384 KiB, and returned within 10 seconds (up to 4 redirects are followed, and
+  redirects from `https://` must stay on `https://`).
+- `408`, `429`, `5xx`, dropped connections and timeouts are retried twice on the worker. If a
+  request still hits `408`, `429`, `5xx` or a timeout, async dispatch retries it with backoff
+  across the completion window before failing.
+- A URL that permanently fails (`403`, `404`, oversized, invalid image, or disallowed host)
+  fails only its own request: `state: "Failed"`, and `stateMessage` says why, for example
+  `the server answered HTTP 403 (an expired presigned URL answers 403)`.
+  [Reconcile](#reconcile-with-s3) resubmits those ids with new URLs.
 - S3 serves at least 5,500 GET requests per second per prefix, and answers `503 SlowDown`
   while it scales up. Above that rate, spread the images across prefixes, for example keys
   that start with a hash.
-- The stored request and the webhook show every image as `"REDACTED"`, so your URLs are not
-  saved with the results.
+- The stored request and the webhook show every image as `"REDACTED"`, so your URLs (including
+  presigned query strings) are not saved with the results.
 
 ## Half-size vectors (float16)
 

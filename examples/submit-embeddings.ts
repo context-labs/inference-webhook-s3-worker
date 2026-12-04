@@ -1,20 +1,26 @@
 /**
  * Submit images to inference.net async image embeddings, in groups.
- * Same behavior as python/submit.py: 10 requests x 50 images per group, bounded
- * concurrency, a target images/s, retries, and a JSONL log for resume.
+ * Same behavior as python/submit.py: bounded concurrency, a target images/s,
+ * retries, and a JSONL log for resume.
  * Each accepted group is printed as one JSON line and appended to the log.
  *
  * Usage (Node.js 22.18+, no dependencies; runs the .ts file directly):
  *   export INFERENCE_API_KEY=... INFERENCE_WEBHOOK_ID=... INFERENCE_MODEL=...
+ *   # Recommended: pass https:// image URLs (or s3:// paths presigned locally) with 50 requests x 50 images = 2,500 images/group:
+ *   REQUESTS_PER_GROUP=50 node examples/submit-embeddings.ts urls.csv
+ *   AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=us-east-1 \
+ *     PRESIGN_HOURS=72 REQUESTS_PER_GROUP=50 node examples/submit-embeddings.ts s3-manifest.csv
+ *   # Local files (base64-encoded into data URLs; default 10 requests x 50 images = 500 images/group):
  *   node examples/submit-embeddings.ts ./images              # every .jpg/.jpeg/.png/.webp under a folder; id = relative path
- *   node examples/submit-embeddings.ts manifest.csv          # CSV with header "id,path" (no quoted fields)
  *   RATE=2000 CONCURRENCY=16 LOG=submitted.jsonl node examples/submit-embeddings.ts manifest.csv
- *   EMBED_DTYPE=float16 node examples/submit-embeddings.ts ./images  # half-size vectors
- * A manifest path that starts with https:// is sent as an image URL, not read and encoded.
+ *   EMBED_DTYPE=float16 node examples/submit-embeddings.ts urls.csv  # half-size vectors
+ *
+ * A manifest CSV has header "id,path" (no quoted fields). Paths starting with https:// are sent
+ * as image URLs; s3://bucket/key paths are presigned locally with SigV4 when PRESIGN_HOURS is set.
  *
  * Exit code 1 if any group or image failed; rerun the same command to retry only those.
  */
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
@@ -38,10 +44,78 @@ const LOG = process.env.LOG ?? "submitted.jsonl";
 const RATE = Number(process.env.RATE ?? 1000); // target images/s
 const CONCURRENCY = Number(process.env.CONCURRENCY ?? 8); // groups in flight
 const IMAGES_PER_REQUEST = Number(process.env.IMAGES_PER_REQUEST ?? 50); // 1-50
-const REQUESTS_PER_GROUP = Number(process.env.REQUESTS_PER_GROUP ?? 10); // 1-50
+const REQUESTS_PER_GROUP = Number(process.env.REQUESTS_PER_GROUP ?? 10); // 1-50 (use 50 with image URLs)
 const EMBED_DTYPE = process.env.EMBED_DTYPE ?? "float32"; // float16 halves each vector
+const PRESIGN_HOURS = Number(process.env.PRESIGN_HOURS ?? 0); // 72-168 to presign s3:// paths locally
+if (PRESIGN_HOURS && (Number.isNaN(PRESIGN_HOURS) || PRESIGN_HOURS < 72 || PRESIGN_HOURS > 168)) {
+  console.error("PRESIGN_HOURS must be 72-168: a request can wait up to 72 h, and S3 signs for at most 7 days");
+  process.exit(2);
+}
+const PRESIGN_SECONDS = Math.floor(PRESIGN_HOURS * 3600);
+const AWS_ACCESS_KEY_ID = process.env.AWS_ACCESS_KEY_ID ?? "";
+const AWS_SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY ?? "";
+const AWS_SESSION_TOKEN = process.env.AWS_SESSION_TOKEN;
+const AWS_REGION = process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? "";
+const AWS_ENDPOINT_URL_S3 = process.env.AWS_ENDPOINT_URL_S3;
+if (PRESIGN_SECONDS && (!AWS_ACCESS_KEY_ID || !AWS_SECRET_ACCESS_KEY || !AWS_REGION)) {
+  console.error("PRESIGN_HOURS requires AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION");
+  process.exit(2);
+}
 
 type Item = { id: string; path: string };
+
+const encodeRfc3986 = (value: string) =>
+  encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
+const hmac = (key: string | Buffer, data: string) => createHmac("sha256", key).update(data).digest();
+
+/** Locally signs an s3://bucket/key GET URL with AWS SigV4 (no network request to S3). */
+function presignS3GetUrl(s3Path: string, expiresSeconds: number, now = new Date()): string {
+  const withoutScheme = s3Path.slice("s3://".length);
+  const slash = withoutScheme.indexOf("/");
+  if (slash <= 0 || slash === withoutScheme.length - 1) throw new Error(`invalid s3:// path: ${s3Path}`);
+  const bucket = withoutScheme.slice(0, slash);
+  const key = withoutScheme.slice(slash + 1);
+  const encodedKey = key.split("/").map(encodeRfc3986).join("/");
+
+  const base = AWS_ENDPOINT_URL_S3
+    ? new URL(AWS_ENDPOINT_URL_S3)
+    : bucket.includes(".")
+      ? new URL(`https://s3.${AWS_REGION}.amazonaws.com`)
+      : new URL(`https://${bucket}.s3.${AWS_REGION}.amazonaws.com`);
+  const pathStyle = Boolean(AWS_ENDPOINT_URL_S3) || bucket.includes(".");
+  const basePath = base.pathname.replace(/\/+$/, "");
+  const canonicalUri = pathStyle ? `${basePath}/${encodeRfc3986(bucket)}/${encodedKey}` : `/${encodedKey}`;
+
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const credentialScope = `${dateStamp}/${AWS_REGION}/s3/aws4_request`;
+  const params: [string, string][] = [
+    ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+    ["X-Amz-Credential", `${AWS_ACCESS_KEY_ID}/${credentialScope}`],
+    ["X-Amz-Date", amzDate],
+    ["X-Amz-Expires", String(expiresSeconds)],
+    ["X-Amz-SignedHeaders", "host"],
+  ];
+  if (AWS_SESSION_TOKEN) params.push(["X-Amz-Security-Token", AWS_SESSION_TOKEN]);
+  params.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonicalQuery = params.map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`).join("&");
+
+  const canonicalRequest = ["GET", canonicalUri, canonicalQuery, `host:${base.host}\n`, "host", "UNSIGNED-PAYLOAD"].join("\n");
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    createHash("sha256").update(canonicalRequest).digest("hex"),
+  ].join("\n");
+  const kDate = hmac(`AWS4${AWS_SECRET_ACCESS_KEY}`, dateStamp);
+  const kRegion = hmac(kDate, AWS_REGION);
+  const kService = hmac(kRegion, "s3");
+  const kSigning = hmac(kService, "aws4_request");
+  const signature = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
+
+  return `${base.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
 
 function listImages(src: string): Item[] {
   if (src.endsWith(".csv")) {
@@ -58,10 +132,16 @@ function listImages(src: string): Item[] {
     .map((file) => ({ id: file, path: join(src, file) }));
 }
 
-/** S3 HOOK: replace or extend this to read from your own storage (e.g. @aws-sdk/client-s3 GetObject for s3:// paths). */
+/** S3 HOOK: replace or extend this to read from your own storage (or set PRESIGN_HOURS=72 to presign s3:// paths). */
 async function readImage(path: string): Promise<Buffer> {
-  if (path.startsWith("s3://")) throw new Error("s3:// paths need an S3 client: edit readImage()");
+  if (path.startsWith("s3://")) throw new Error("s3:// paths need PRESIGN_HOURS=72 (recommended) or an S3 client in readImage()");
   return readFile(path);
+}
+
+async function imageUrl(path: string): Promise<string> {
+  if (path.startsWith("https://")) return path;
+  if (path.startsWith("s3://") && PRESIGN_SECONDS) return presignS3GetUrl(path, PRESIGN_SECONDS);
+  return `data:image/${MIME[extname(path).toLowerCase()] ?? "jpeg"};base64,${(await readImage(path)).toString("base64")}`;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -141,9 +221,7 @@ async function submitGroup(group: Item[]): Promise<void> {
     for (const { id, path } of group.slice(i, i + IMAGES_PER_REQUEST)) {
       let uri: string;
       try {
-        uri = path.startsWith("https://")
-          ? path
-          : `data:image/${MIME[extname(path).toLowerCase()] ?? "jpeg"};base64,${(await readImage(path)).toString("base64")}`;
+        uri = await imageUrl(path);
       } catch (e) {
         console.error(`SKIP ${id}: ${e instanceof Error ? e.message : String(e)}`);
         continue;

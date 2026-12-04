@@ -4,9 +4,9 @@ Send images to the inference.net async Group API and read the vectors back from 
 
 | File | What it does | Use it when |
 | --- | --- | --- |
-| [`embed-minimal.ts`](embed-minimal.ts) | Sends 1–2,500 images as one group (up to 50 requests of 50 images). Prints the `groupId`. | You want to try the API or read the smallest correct client. |
+| [`embed-minimal.ts`](embed-minimal.ts) | Sends 1–2,500 `https://` image URLs (or local files) as one group (up to 50 requests of 50 images). Prints the `groupId`. | You want to try the API or read the smallest correct client. |
 | [`read-results.ts`](read-results.ts) | Reads a saved `groups/<groupId>.json` and yields `[customId, Float32Array]`. Works as a CLI or a library. | Every time you read results. |
-| [`../submit-embeddings.ts`](../submit-embeddings.ts) | The full submitter: folder or CSV input, target rate, concurrency, retries, resume. | Bulk jobs. Graduate to it when you need rate control, retries, or resume after a crash. |
+| [`../submit-embeddings.ts`](../submit-embeddings.ts) | The full submitter: CSV manifest (`https://` URLs, `s3://` with `PRESIGN_HOURS=72`, or paths) or folder, target rate, concurrency, retries, resume. | Bulk jobs. Graduate to it when you need rate control, presigning, retries, or resume after a crash. |
 
 ## Prerequisites
 
@@ -27,8 +27,12 @@ From the repo root:
 ```sh
 export INFERENCE_API_KEY=... INFERENCE_WEBHOOK_ID=... INFERENCE_MODEL=...
 
-node examples/typescript/embed-minimal.ts cats/0001.jpg cats/0002.jpg
+# Recommended: pass https:// image URLs (GPU workers fetch them directly)
+node examples/typescript/embed-minimal.ts https://cdn.example.com/cats/0001.jpg https://cdn.example.com/cats/0002.jpg
 # {"groupId":"...","groupSize":1}
+
+# Local files also work (sent as base64 data URLs):
+node examples/typescript/embed-minimal.ts cats/0001.jpg cats/0002.jpg
 ```
 
 `groupSize` is the number of requests (50 images each), not images. When every request is done, the Worker saves the group to `<S3_KEY_PREFIX>groups/<groupId>.json`. Download it and read it:
@@ -49,8 +53,11 @@ Each request carries your ids in `metadata.custom_ids`, in the same order as `in
 requests.push({
   model: process.env.INFERENCE_MODEL ?? "your-embedding-model-id",
   encoding_format: "base64",
-  input: chunk.map((file) => { /* one data: URI image per entry */ }),
-  metadata: { custom_ids: chunk },
+  input: chunk.map((item) => {
+    const url = item.startsWith("https://") ? item : `data:image/...;base64,...`;
+    return [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }];
+  }),
+  metadata: { custom_ids: chunk.map((item) => (item.startsWith("https://") ? item.split("?")[0]! : item)) },
 });
 ```
 
